@@ -13,10 +13,13 @@
 ## 安装
 
 ```sh
+# npm（推荐）
+dsh plugin --profile web add dsh-lock
+# 或直接从 GitHub
 dsh plugin --profile web add github:felixpu/dsh-lock
 ```
 
-安装后重启宿主进程。
+安装后重启宿主进程。未设置密码时插件完全惰性（不拦截任何请求）；首次打开页面会弹出「设置访问密码」引导，可点「暂不设置」跳过。
 
 ## 使用
 
@@ -36,19 +39,35 @@ dsh plugin --profile web add github:felixpu/dsh-lock
 
 ## 安全说明
 
-- 密码以 **scrypt**（N=2^15, r=8, p=1）加盐哈希存储，比对使用常量时间比较
-- 解锁后签发的是短期令牌，而非保存密码本身
-- 存储位置在插件私有目录下，卸载插件不会把密码留在会话或配置里
+- 密码以 **scrypt**（N=2^15, r=8, p=1）加盐哈希存储，比对使用常量时间比较；
+  凭据里的 scrypt 参数会做范围校验，被篡改成超范围参数一律拒绝（fail-closed）
+- 解锁后签发的是短期令牌（12h，HttpOnly + SameSite=Strict；HTTPS 监听下自动加 `Secure`），
+  而非保存密码本身；锁定/改密码/重置会吊销全部 token
+- **数据闸覆盖 HTTP 与 WebSocket**：`/api/*` 的 HTTP 请求由 `connection/request` 拦，
+  `/api/remote.mux` 的 WebSocket 升级由 `webserver/upgrade` 独立拦，未解锁一律 401
+- 凭据文件损坏/被删**不会**静默变成「未设密码放行」：文件存在但不可读时保持锁定态、
+  拒绝解锁并提示；只有文件确实不存在才回到未配置状态
+- 存储位置在插件私有目录下（目录 0700、文件 0600、原子写），卸载插件不会把密码留在会话或配置里
 
 > ⚠️ 这是**界面门禁**，不是磁盘加密。它防的是「别人走到你电脑前直接操作 DSH」，
-> 不能防止能读取你用户目录下文件的攻击者。
+> 不能防止能读取你用户目录下文件的攻击者，也不能防止持有 DSH 自带 `?token=<launchToken>`
+> 链接的人绕过密码。这是所有本地密码锁的共同边界。
 
 ## 宿主贡献
 
-- `inject: ['webServer']`，注册解锁/锁定相关的同源路由
+- `inject: ['webServer']`，注册解锁/锁定相关的同源路由（`/api/dsh-lock/*`）：
+  - `GET /status`：锁定状态（锁定态不暴露凭据路径）
+  - `POST /setup`：首次设密码（仅未设密码时可用）
+  - `POST /unlock` / `POST /lock`：解锁 / 立即锁定（需有效 token）
+  - `POST /change`：改密码（需已解锁或用旧密码）
+  - `POST /reset`：删除凭据、恢复未设密码（需已解锁）
+  - `GET/POST /settings`：自动锁定档位读写（需有效 token）
+  - `POST /dismiss-setup`：记录「暂不设置」
+- 数据闸：`connection/request` 拦 `/api/*` HTTP 请求，`webserver/upgrade` 拦 WebSocket 升级
+- 测试：`node --test test/host.test.js`（零依赖，用临时 `$DSH_HOME`，不碰真实凭据）
 - 无客户端以外的外部依赖
 - **不产出面向用户的自然语言**：所有路由响应只回机器可读的 `error` code
-  （如 `invalid-password` / `too-many-attempts` / `locked`），由客户端字典翻译。
+  （如 `invalid-password` / `too-many-attempts` / `locked` / `credentials-corrupt`），由客户端字典翻译。
   宿主无从知道 UI 语言，写死中/英文都会在另一种语言下露馅。
   唯一保留自然语言的地方是宿主**日志**（`ctx.logger.info`），那是给开发者看的。
 

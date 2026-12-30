@@ -150,6 +150,8 @@ window.__ModuleLoader__.load({
       'error.passwordTooShort': '密码至少 4 位',
       'error.throttled': '尝试次数过多，请稍后再试',
       'error.failed': '操作失败，请重试',
+      'error.credentialsCorrupt': '密码凭据文件已损坏或不可读，无法解锁。请删除 $DSH_HOME/.dsh-lock/credentials.json 后重启 DSH。',
+      'error.locked': '界面已锁定，请刷新后重试。',
       'error.unreachable': '无法连接 DSH 宿主，请确认服务正在运行后刷新页面。',
       'error.hostUnavailableTitle': 'DSH 暂时无法访问',
       'hint.credentials': '密码经 scrypt 单向哈希存储，忘记密码可删除 $DSH_HOME/{path} 后重启 DSH。',
@@ -180,6 +182,8 @@ window.__ModuleLoader__.load({
       'error.passwordTooShort': 'The password must be at least 4 characters',
       'error.throttled': 'Too many attempts. Please try again later.',
       'error.failed': 'Something went wrong. Please try again.',
+      'error.credentialsCorrupt': 'The password credential file is corrupted or unreadable; unlock is not possible. Delete $DSH_HOME/.dsh-lock/credentials.json and restart DSH.',
+      'error.locked': 'The interface is locked. Refresh and try again.',
       'error.unreachable': 'Cannot reach the DSH host. Make sure the service is running, then refresh the page.',
       'error.hostUnavailableTitle': 'DSH is temporarily unavailable',
       'hint.credentials': 'The password is stored as a one-way scrypt hash. If you forget it, delete $DSH_HOME/{path} and restart DSH.',
@@ -403,6 +407,8 @@ window.__ModuleLoader__.load({
       guideForced: false,
       // 凭据文件相对路径（$DSH_HOME 之下），由宿主下发，用于提示文案。
       credentialsPath: '',
+      // 自动锁定档位（分钟），由 /status 下发；/settings 在锁定态会 401，故需此回退。
+      autoLockMinutes: 0,
       unreachable: 0, // 0=正常；-1=网络不可达；其他=宿主 HTTP 状态码
     };
 
@@ -432,7 +438,17 @@ window.__ModuleLoader__.load({
 
     async function request(path, options) {
       var res = await fetch(API + path, Object.assign({ credentials: 'same-origin' }, options || {}));
-      if (res.status === 401) return { error: 'invalid-password' };
+      // 401/423 需读 body 的 error 才能区分「密码错」「已锁定」「凭据损坏」，
+      // 一律当作 invalid-password 会丢信息（例如凭据文件损坏时用户看到「密码不正确」）。
+      if (res.status === 401 || res.status === 423) {
+        var errBody = await res.json().catch(function () {
+          return {};
+        });
+        if (errBody && errBody.error === 'credentials-corrupt') return { error: 'credentials-corrupt' };
+        if (errBody && errBody.error === 'locked') return { error: 'locked' };
+        if (errBody && errBody.error === 'invalid-password') return { error: 'invalid-password', attempts: errBody.attempts };
+        return { error: 'invalid-password' };
+      }
       if (res.status === 429) {
         var body = await res.json().catch(function () {
           return {};
@@ -465,6 +481,7 @@ window.__ModuleLoader__.load({
           configured: configured,
           setupDismissed: !!data.setupDismissed,
           credentialsPath: typeof data.credentialsPath === 'string' ? data.credentialsPath : '',
+          autoLockMinutes: typeof data.autoLockMinutes === 'number' ? data.autoLockMinutes : 0,
           // 未设密码：仅在「未跳过」或「本次手动拉起」时显示引导；
           // 已设密码：未解锁就显示解锁框。
           locked: configured
@@ -510,12 +527,19 @@ window.__ModuleLoader__.load({
     }
 
     async function loadAutoLockSetting() {
+      // /settings 在「已设密码未解锁」时返回 401：此时回退用 /status 下发的
+      // state.autoLockMinutes，不要把自动锁定静默置 0（那等于关掉保护）。
       try {
         var data = await request('/settings');
-        autoLockMinutes = typeof data.autoLockMinutes === 'number' ? data.autoLockMinutes : 0;
+        if (data && typeof data.autoLockMinutes === 'number') {
+          autoLockMinutes = data.autoLockMinutes;
+        } else {
+          autoLockMinutes = state.autoLockMinutes || 0;
+        }
         scheduleAutoLock();
       } catch (err) {
-        autoLockMinutes = 0;
+        autoLockMinutes = state.autoLockMinutes || 0;
+        scheduleAutoLock();
       }
     }
 
@@ -760,6 +784,16 @@ window.__ModuleLoader__.load({
         setBusy(false);
         if (result.error === 'throttled') {
           setError(t('error.throttled'));
+          return;
+        }
+        if (result.error === 'credentials-corrupt') {
+          setError(t('error.credentialsCorrupt'));
+          return;
+        }
+        if (result.error === 'locked') {
+          // 已锁定不是密码错误：刷新一次状态，让遮罩/提示反映真实情况。
+          syncState();
+          setError(t('error.locked'));
           return;
         }
         if (result.error) {
@@ -1032,9 +1066,20 @@ window.__ModuleLoader__.load({
       var savedState = React.useState(false);
       var saved = savedState[0];
       var setSaved = savedState[1];
+      var saveErrState = React.useState('');
+      var saveErr = saveErrState[0];
+      var setSaveErr = saveErrState[1];
       var loadedState = React.useState(false);
       var loaded = loadedState[0];
       var setLoaded = loadedState[1];
+      var debounceRef = React.useRef(null);
+      var savedTimerRef = React.useRef(null);
+      React.useEffect(function () {
+        return function () {
+          if (debounceRef.current) clearTimeout(debounceRef.current);
+          if (savedTimerRef.current) clearTimeout(savedTimerRef.current);
+        };
+      }, []);
 
       React.useEffect(function () {
         var alive = true;
@@ -1060,6 +1105,7 @@ window.__ModuleLoader__.load({
 
       async function save(value) {
         setMinutes(value);
+        setSaveErr('');
         var result = await request('/settings', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
@@ -1069,10 +1115,32 @@ window.__ModuleLoader__.load({
           autoLockMinutes = value;
           scheduleAutoLock();
           setSaved(true);
-          setTimeout(function () {
+          if (savedTimerRef.current) clearTimeout(savedTimerRef.current);
+          savedTimerRef.current = setTimeout(function () {
             setSaved(false);
           }, 1800);
+          return;
         }
+        // 保存失败：明确提示，不假装已生效（此前静默吞掉，用户以为保存成功）。
+        setSaveErr(t('error.failed'));
+      }
+
+      /** 自定义分钟数：防抖再落盘，避免逐字符 POST；值限定 1..1440 的整数。 */
+      function saveCustomSoon(raw) {
+        if (debounceRef.current) clearTimeout(debounceRef.current);
+        debounceRef.current = setTimeout(function () {
+          var parsed = parseInt(raw, 10);
+          if (!Number.isFinite(parsed) || parsed < 1) {
+            setSaveErr(t('error.failed'));
+            return;
+          }
+          if (parsed > 1440) {
+            setSaveErr(t('error.failed'));
+            setCustom('1440');
+            parsed = 1440;
+          }
+          save(parsed);
+        }, 400);
       }
 
       function onSelect(event) {
@@ -1112,18 +1180,20 @@ window.__ModuleLoader__.load({
             className: 'dlk-input dlk-input-num',
             type: 'number',
             min: 1,
+            max: 1440,
+            step: 1,
             placeholder: t('autoLock.customPlaceholder'),
             value: custom,
             onChange: function (e) {
               setCustom(e.target.value);
-              var parsed = parseInt(e.target.value, 10);
-              if (Number.isFinite(parsed) && parsed > 0) save(parsed);
+              saveCustomSoon(e.target.value);
             },
           }),
         );
       }
 
       if (saved) children.push(h('span', { key: 'saved', className: 'dlk-ok' }, t('autoLock.saved')));
+      if (saveErr) children.push(h('span', { key: 'saveErr', className: 'dlk-err' }, saveErr));
 
       return h(
         'div',
